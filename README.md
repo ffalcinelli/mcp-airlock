@@ -148,7 +148,7 @@ Every option is a CLI flag or an environment variable (`mcp-airlock --help`).
 | `--oidc-redirect-url` | `MCP_AIRLOCK_OIDC_REDIRECT_URL` | `http://127.0.0.1:8082/callback` | Loopback callback (`http`, loopback host, explicit port) |
 | `--oidc-issuer` | `MCP_AIRLOCK_OIDC_ISSUER` | | Issuer your client ID is registered with; discovery must find exactly this one |
 | `--oidc-discovery-url` | `MCP_AIRLOCK_OIDC_DISCOVERY_URL` | | Authorization server metadata URL (skips discovery from the MCP server) |
-| `--kc-auth-url`, `--kc-token-url`, `--kc-par-url` | `MCP_AIRLOCK_KC_AUTH_URL`, `…_KC_TOKEN_URL`, `…_KC_PAR_URL` | | Endpoint overrides (no discovery when all three are set) |
+| `--oidc-auth-url`, `--oidc-token-url`, `--oidc-par-url` | `MCP_AIRLOCK_OIDC_AUTH_URL`, `…_OIDC_TOKEN_URL`, `…_OIDC_PAR_URL` | | Endpoint overrides (no discovery when all three are set). The old `--kc-*-url` names still work but are deprecated |
 | `--oidc-offline-access` | `MCP_AIRLOCK_OIDC_OFFLINE_ACCESS` | off | Also request `offline_access` when the provider offers it |
 | `--auth-scheme` | `MCP_AIRLOCK_AUTH_SCHEME` | `bearer` | `Authorization` scheme (`bearer` or `dpop`); the DPoP proof is sent either way |
 | `--auth-timeout-secs` | `MCP_AIRLOCK_AUTH_TIMEOUT_SECS` | `300` | How long to wait for the browser login |
@@ -158,7 +158,7 @@ Every option is a CLI flag or an environment variable (`mcp-airlock --help`).
 | `--user-id` | `MCP_AIRLOCK_USER_ID` | `default_user` | Name the credentials are stored under in the keychain |
 | `--template-dir` | `MCP_AIRLOCK_TEMPLATE_DIR` | | Custom `success.html` / `failure.html` for the login callback |
 | `--log-level` | `MCP_AIRLOCK_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace` (`RUST_LOG` also works) |
-| `--log-dir` | `MCP_AIRLOCK_LOG_DIR` | per-user state dir | Where `mcp-airlock.log` is written |
+| `--log-dir` | `MCP_AIRLOCK_LOG_DIR` | per-user state dir | Where the daily `mcp-airlock.YYYY-MM-DD.log` files are written (the last 7 are kept) |
 
 The authorization server is chosen in this order: the three endpoint overrides, then `--oidc-discovery-url`, then dynamic discovery from the MCP server.
 

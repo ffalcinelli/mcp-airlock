@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A request cancelled by the client while a login was running (MCP SDKs cancel on their request timeout, often 60 s) closed the airlock for good: every later request hung until restart. Re-authentication now runs in its own task, so it finishes, records its outcome and reopens the airlock even when the request that started it is cancelled.
+- The login callback server now listens on the path of `--oidc-redirect-url`; it always used `/callback`, so redirect URIs with another path timed out.
+- Failures to delete credentials from the OS keychain (e.g. when discarding credentials of another issuer) are reported instead of ignored.
+
+### Changed
+- The endpoint overrides are now `--oidc-auth-url`, `--oidc-token-url` and `--oidc-par-url` (`MCP_AIRLOCK_OIDC_{AUTH,TOKEN,PAR}_URL`). For library users, `Config`'s `kc_*_url` fields are renamed to `oidc_*_url`, and `Config::apply_deprecated_env` applies the old variables after `try_parse_from`.
+- Log files rotate daily (`mcp-airlock.YYYY-MM-DD.log`) and the last 7 are kept, instead of a single file that grew forever.
+- stderr logs have no ANSI colour codes when stderr is not a terminal (MCP clients save it to files).
+
+### Deprecated
+- `--kc-auth-url`, `--kc-token-url`, `--kc-par-url` and `MCP_AIRLOCK_KC_{AUTH,TOKEN,PAR}_URL`. They still work; the variables log a warning.
+
 ## [0.0.1] - 2026-10-11
 
 First release. The project was developed as `mcp-passport` and renamed to `mcp-airlock` before release: the binary, library, `MCP_AIRLOCK_*` environment variables, default client ID, keychain entries and log directory all use the new name.

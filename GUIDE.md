@@ -30,7 +30,7 @@ Every setting is a CLI flag or an `MCP_AIRLOCK_*` environment variable; flags wi
 
 ### How the authorization server is found
 
-1. If `--kc-auth-url`, `--kc-token-url` and `--kc-par-url` are all set, they are used as is.
+1. If `--oidc-auth-url`, `--oidc-token-url` and `--oidc-par-url` are all set, they are used as is. (The old `--kc-*-url` flags and `MCP_AIRLOCK_KC_*_URL` variables still work, but are deprecated.)
 2. Otherwise, `--oidc-discovery-url` is fetched as the authorization server metadata.
 3. Otherwise, the server is discovered from the MCP server:
    1. the `resource_metadata` URL of its 401 challenge (same origin only), or `/.well-known/oauth-protected-resource/<path>`, then `/.well-known/oauth-protected-resource`;
@@ -124,7 +124,7 @@ In the `mcp-airlock` client:
 
 ### Logs
 
-Logs go to stderr and to `mcp-airlock.log` in the log directory; the path is printed at startup. Defaults:
+Logs go to stderr and to a daily file, `mcp-airlock.YYYY-MM-DD.log`, in the log directory (the last 7 are kept); the path is printed at startup. Defaults:
 
 - **Linux**: `$XDG_STATE_HOME/mcp-airlock/logs` (usually `~/.local/state/mcp-airlock/logs`)
 - **macOS**: `~/Library/Application Support/mcp-airlock/logs`

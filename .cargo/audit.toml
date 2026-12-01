@@ -6,5 +6,10 @@ ignore = [
     "RUSTSEC-2026-0145",
     "RUSTSEC-2026-0204",
     "RUSTSEC-2026-0185",
-    "RUSTSEC-2026-0190"
+    "RUSTSEC-2026-0190",
+    # cookie 0.16.2: private-cookie nonce reuse after fork. Only pulled in by
+    # webdriver (fantoccini dev-dependency, test-only), built without the
+    # `private` feature, and no webdriver release depends on cookie >= 0.18.3.
+    # cookie 0.18.x in the lockfile is already on the patched 0.18.3.
+    "RUSTSEC-2026-0594"
 ]
