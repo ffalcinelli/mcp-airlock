@@ -178,9 +178,16 @@ impl Vault {
                     .map_err(|e| anyhow::anyhow!("Mutex poisoned: {}", e))?
                     .remove(&self.make_key(user_id, secret.suffix()));
             }
-            Backend::Keyring => {
-                let _ = self.keyring_entry(user_id, secret)?.delete_credential();
-            }
+            Backend::Keyring => match self.keyring_entry(user_id, secret)?.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => {}
+                Err(e) => {
+                    return Err(anyhow::anyhow!(e).context(format!(
+                        "Failed to delete {} from the OS keychain{}",
+                        secret.label(),
+                        KEYCHAIN_HINT
+                    )))
+                }
+            },
         }
         Ok(())
     }
@@ -426,19 +433,5 @@ mod tests {
         assert_eq!(result.2?, Some("refresh-456".into()));
         assert_eq!(reader.get_token("u")?, None);
         Ok(())
-    }
-
-    #[test]
-    fn test_vault_real_keyring_attempt() {
-        let vault = Vault::keyring("mcp-airlock-unit-test-real");
-
-        // This will likely fail in CI but it's okay, we just want to cover the lines.
-        // We use a dummy user to avoid messing up real keys.
-        let _ = vault.store_token("dummy_user_test", "dummy_token");
-        let _ = vault.get_token("dummy_user_test");
-        let _ = vault.delete_token("dummy_user_test");
-        let _ = vault.store_dpop_key("dummy_user_test", b"dummy");
-        let _ = vault.get_dpop_key("dummy_user_test");
-        let _ = vault.delete_dpop_key("dummy_user_test");
     }
 }

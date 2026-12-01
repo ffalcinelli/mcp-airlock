@@ -138,9 +138,9 @@ pub fn validate_config(config: &Config) -> Result<()> {
         (&config.remote_sse_url, "--remote-sse-url"),
         (&config.oidc_discovery_url, "--oidc-discovery-url"),
         (&config.oidc_issuer, "--oidc-issuer"),
-        (&config.kc_auth_url, "--kc-auth-url"),
-        (&config.kc_token_url, "--kc-token-url"),
-        (&config.kc_par_url, "--kc-par-url"),
+        (&config.oidc_auth_url, "--oidc-auth-url"),
+        (&config.oidc_token_url, "--oidc-token-url"),
+        (&config.oidc_par_url, "--oidc-par-url"),
     ];
     for (url, what) in optional {
         if let Some(url) = url {
@@ -184,9 +184,9 @@ where
         discovery_url: config.oidc_discovery_url.clone(),
         client_id: config.oidc_client_id.clone(),
         redirect_url: config.oidc_redirect_url.clone(),
-        auth_url_override: config.kc_auth_url.clone(),
-        token_url_override: config.kc_token_url.clone(),
-        par_url_override: config.kc_par_url.clone(),
+        auth_url_override: config.oidc_auth_url.clone(),
+        token_url_override: config.oidc_token_url.clone(),
+        par_url_override: config.oidc_par_url.clone(),
         template_dir: config.template_dir.clone(),
         allow_insecure_http: config.allow_insecure_http,
         expected_issuer: config.oidc_issuer.clone(),
@@ -236,8 +236,11 @@ where
             line_res = reader.next_line() => {
                 match line_res {
                     Ok(Some(line)) => {
-                        let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
-                        if let Some(target) = parsed.as_ref().and_then(cancelled_request_key) {
+                        let Some(parsed) = parse_line(&line) else {
+                            continue;
+                        };
+                        let message = parsed.as_ref().ok();
+                        if let Some(target) = message.and_then(cancelled_request_key) {
                             if let Some((handle, era)) = in_flight.lock().await.remove(&target) {
                                 info!("Client cancelled request {}; stopping it.", target);
                                 // Dropping the HTTP response closes its stream, which is
@@ -250,8 +253,8 @@ where
                             }
                         }
 
-                        let key = parsed.as_ref().and_then(request_key);
-                        let era = parsed.as_ref().map(mcp::era_of).unwrap_or(Era::Legacy);
+                        let key = message.and_then(request_key);
+                        let era = message.map(mcp::era_of).unwrap_or(Era::Legacy);
                         let proxy_task = proxy.clone();
                         let task_stdout_tx = stdout_tx.clone();
                         let task_in_flight = in_flight.clone();
@@ -260,7 +263,7 @@ where
                         // before it is inserted.
                         let mut guard = in_flight.lock().await;
                         let handle = tasks.spawn(async move {
-                            process_message(proxy_task, line, task_stdout_tx).await;
+                            process_message(proxy_task, parsed, task_stdout_tx).await;
                             if let Some(k) = task_key {
                                 task_in_flight.lock().await.remove(&k);
                             }
@@ -346,11 +349,17 @@ fn jsonrpc_error(id: serde_json::Value, code: i64, message: String) -> String {
     .to_string()
 }
 
-async fn process_message(proxy: Arc<Proxy>, line: String, stdout_tx: mpsc::Sender<String>) {
-    if line.trim().is_empty() {
-        return;
-    }
-    let payload = match serde_json::from_str::<serde_json::Value>(&line) {
+/// Parses a stdin line; `None` for a blank line, which is skipped.
+fn parse_line(line: &str) -> Option<serde_json::Result<serde_json::Value>> {
+    (!line.trim().is_empty()).then(|| serde_json::from_str(line))
+}
+
+async fn process_message(
+    proxy: Arc<Proxy>,
+    parsed: serde_json::Result<serde_json::Value>,
+    stdout_tx: mpsc::Sender<String>,
+) {
+    let payload = match parsed {
         Ok(payload) => payload,
         Err(e) => {
             error!("Invalid JSON received on stdio: {:?}", e);
@@ -402,7 +411,7 @@ mod tests {
             AuthScheme::Bearer,
         );
 
-        process_message(proxy, "invalid json".to_string(), tx).await;
+        process_message(proxy, serde_json::from_str("invalid json"), tx).await;
         let resp: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(resp["id"], serde_json::Value::Null);
         assert_eq!(resp["error"]["code"], PARSE_ERROR);
@@ -471,7 +480,7 @@ mod tests {
         let bad_override = parse(&[
             "--remote-mcp-url",
             "https://mcp.example.com/mcp",
-            "--kc-token-url",
+            "--oidc-token-url",
             "http://as.example.com/token",
         ]);
         assert!(validate_config(&bad_override).is_err());
@@ -492,7 +501,7 @@ mod tests {
 
         process_message(
             proxy,
-            json!({"jsonrpc": "2.0", "id": "req-7", "method": "tools/list"}).to_string(),
+            Ok(json!({"jsonrpc": "2.0", "id": "req-7", "method": "tools/list"})),
             tx,
         )
         .await;
@@ -514,7 +523,7 @@ mod tests {
         // A response to a server-initiated request has an id but no method.
         process_message(
             proxy,
-            json!({"jsonrpc": "2.0", "id": 3, "result": {}}).to_string(),
+            Ok(json!({"jsonrpc": "2.0", "id": 3, "result": {}})),
             tx,
         )
         .await;
@@ -522,12 +531,15 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_process_message_ignores_blank_lines() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let proxy = proxy_for("http://localhost:1/rpc", Vault::in_memory("svc"));
-        process_message(proxy, "   ".to_string(), tx).await;
-        assert!(rx.try_recv().is_err());
+    #[test]
+    fn test_parse_line_skips_blank_lines() {
+        assert!(parse_line("").is_none());
+        assert!(parse_line("  \t ").is_none());
+        assert!(matches!(parse_line("nope"), Some(Err(_))));
+        assert_eq!(
+            parse_line(r#"{"id":1}"#).unwrap().unwrap(),
+            json!({"id": 1})
+        );
     }
 
     #[tokio::test]
@@ -548,12 +560,7 @@ mod tests {
         );
 
         // A notification has no ID, so it shouldn't produce a response to stdout_tx
-        process_message(
-            proxy,
-            json!({"jsonrpc": "2.0", "method": "notify"}).to_string(),
-            tx,
-        )
-        .await;
+        process_message(proxy, Ok(json!({"jsonrpc": "2.0", "method": "notify"})), tx).await;
         assert!(rx.try_recv().is_err());
     }
 
@@ -594,7 +601,7 @@ mod tests {
         // A message with an ID should produce a response to stdout_tx
         process_message(
             proxy,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "test"}).to_string(),
+            Ok(json!({"jsonrpc": "2.0", "id": 1, "method": "test"})),
             tx,
         )
         .await;
@@ -776,9 +783,9 @@ mod tests {
             oidc_discovery_url: None,
             oidc_client_id: "client".into(),
             oidc_redirect_url: "http://localhost:1/callback".into(),
-            kc_auth_url: Some("http://localhost:1/auth".into()),
-            kc_token_url: Some("http://localhost:1/token".into()),
-            kc_par_url: Some("http://localhost:1/par".into()),
+            oidc_auth_url: Some("http://localhost:1/auth".into()),
+            oidc_token_url: Some("http://localhost:1/token".into()),
+            oidc_par_url: Some("http://localhost:1/par".into()),
             log_level: "info".into(),
             log_dir: None,
             allow_insecure_http: false,

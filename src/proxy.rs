@@ -46,7 +46,7 @@ pub struct Proxy {
     /// Current session ID (for persistent SSE).
     session_id: Mutex<Option<String>>,
     /// Serializes re-authentication attempts.
-    reauth_mutex: Mutex<()>,
+    reauth_mutex: Arc<Mutex<()>>,
     /// Outcome of past re-authentication attempts.
     reauth_state: Mutex<ReauthState>,
     /// Credential generation: bumped on every successful re-authentication.
@@ -62,6 +62,25 @@ pub struct Proxy {
     negotiated_version: std::sync::Mutex<Option<String>>,
     /// `x-mcp-header` annotations of the tools seen in `tools/list` results.
     tool_headers: std::sync::Mutex<std::collections::HashMap<String, mcp::ToolHeaders>>,
+    /// This proxy, for the re-authentication task it spawns.
+    me: std::sync::Weak<Self>,
+}
+
+/// Keeps the airlock closed (requests wait) until it is dropped, so it opens
+/// again even if the re-authentication panics.
+struct ClosedAirlock<'a>(&'a watch::Sender<bool>);
+
+impl<'a> ClosedAirlock<'a> {
+    fn close(tx: &'a watch::Sender<bool>) -> Self {
+        let _ = tx.send(true);
+        Self(tx)
+    }
+}
+
+impl Drop for ClosedAirlock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.send(false);
+    }
 }
 
 /// A fresh token rejected within this window means re-authenticating again
@@ -176,7 +195,7 @@ impl Proxy {
             .connect_timeout(crate::auth::CONNECT_TIMEOUT)
             .build()
             .expect("Failed to build HTTP client");
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             http_client,
             remote_url: remote_url.to_string(),
             suspension_rx: rx,
@@ -188,7 +207,7 @@ impl Proxy {
             protocol_version: protocol_version.to_string(),
             auth_scheme,
             session_id: Mutex::new(None),
-            reauth_mutex: Mutex::new(()),
+            reauth_mutex: Arc::default(),
             reauth_state: Mutex::new(ReauthState::default()),
             reauth_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             legacy_session_tx: watch::channel(false).0,
@@ -196,6 +215,7 @@ impl Proxy {
             proactive_refresh_gen: std::sync::Mutex::new(None),
             negotiated_version: std::sync::Mutex::new(None),
             tool_headers: std::sync::Mutex::default(),
+            me: me.clone(),
         })
     }
 
@@ -780,7 +800,6 @@ impl Proxy {
         Ok(())
     }
 
-    /// Resolves once a POST to the remote server has succeeded (so the session
     /// Resolves once a legacy (2025-11-25 or earlier) session is established.
     /// Modern servers have no standalone GET stream, so for them this never
     /// resolves.
@@ -809,7 +828,7 @@ impl Proxy {
     ) -> Result<()> {
         let step_up = reason == ReauthReason::StepUp;
         let attempts_before = self.reauth_state.lock().await.attempts;
-        let _guard = self.reauth_mutex.lock().await;
+        let guard = self.reauth_mutex.clone().lock_owned().await;
 
         let mut allow_refresh = !step_up;
         // A token from a browser login was rejected right away: only a silent
@@ -856,7 +875,36 @@ impl Proxy {
             }
         }
 
-        let _ = self.suspension_tx.send(true);
+        // The attempt runs in its own task: a client that cancels the request
+        // waiting on it (which aborts that request's task) must not abort a
+        // login the user is completing, nor leave the airlock closed.
+        let this = self.me.upgrade().context("The proxy is shutting down")?;
+        let metadata_url = metadata_url.map(str::to_string);
+        let attempt = tokio::spawn(async move {
+            let _guard = guard;
+            this.run_reauth(
+                metadata_url.as_deref(),
+                scopes,
+                reason,
+                allow_refresh,
+                refresh_only,
+            )
+            .await
+        });
+        attempt.await.context("Re-authentication task failed")?
+    }
+
+    /// One re-authentication attempt, with the airlock closed. Called with
+    /// `reauth_mutex` held.
+    async fn run_reauth(
+        &self,
+        metadata_url: Option<&str>,
+        scopes: Option<Vec<String>>,
+        reason: ReauthReason,
+        allow_refresh: bool,
+        refresh_only: bool,
+    ) -> Result<()> {
+        let _airlock = ClosedAirlock::close(&self.suspension_tx);
         info!("Airlock activated. Performing re-authentication...");
 
         // `reauthenticate` bounds the interactive wait with `timeouts.auth`.
@@ -883,30 +931,29 @@ impl Proxy {
         }
         .await;
 
-        {
-            let mut state = self.reauth_state.lock().await;
-            match &result {
-                Ok(None) => {}
-                Ok(Some(via_refresh)) => {
-                    state.attempts += 1;
-                    state.last_error = None;
-                    state.last_success = Some(LastSuccess {
-                        at: std::time::Instant::now(),
-                        scopes,
-                        via_refresh: *via_refresh,
-                    });
-                    self.reauth_count
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    info!("Re-authentication successful. Deactivating Airlock...");
-                }
-                Err(e) => {
-                    state.attempts += 1;
-                    error!("Re-authentication failed: {:?}", e);
-                    state.last_error = Some(format!("{e:#}"));
-                }
+        let mut state = self.reauth_state.lock().await;
+        match &result {
+            Ok(None) => {}
+            Ok(Some(via_refresh)) => {
+                state.attempts += 1;
+                state.last_error = None;
+                state.last_success = Some(LastSuccess {
+                    at: std::time::Instant::now(),
+                    scopes,
+                    via_refresh: *via_refresh,
+                });
+                self.reauth_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                info!("Re-authentication successful. Deactivating Airlock...");
+            }
+            Err(e) => {
+                state.attempts += 1;
+                error!("Re-authentication failed: {:?}", e);
+                state.last_error = Some(format!("{e:#}"));
             }
         }
-        let _ = self.suspension_tx.send(false);
+        // The state is recorded before the airlock opens (`_airlock` drops last).
+        drop(state);
         result.map(|_| ())
     }
 
@@ -1411,6 +1458,54 @@ mod tests {
         assert_eq!(proxy.reauth_state.lock().await.attempts, 1);
         // One discovery run: the path-inserted and the root well-known URIs.
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    /// A client that cancels the request waiting on a login (MCP SDKs do on
+    /// their request timeout) aborts its task. The login must still finish and
+    /// the airlock must open again, or every later request would hang.
+    #[tokio::test]
+    async fn test_cancelled_request_does_not_leave_airlock_closed() -> Result<()> {
+        // The PAR endpoint is slow and fails, so the attempt ends on its own.
+        let app = Router::new()
+            .route(
+                "/par",
+                post(|| async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    (axum::http::StatusCode::BAD_REQUEST, "nope")
+                }),
+            )
+            .fallback(|| async { axum::http::StatusCode::NOT_FOUND });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let proxy = test_proxy(
+            &format!("{base}/rpc"),
+            OidcConfig {
+                redirect_url: "http://127.0.0.1:0/callback".into(),
+                auth_url_override: Some(format!("{base}/auth")),
+                token_url_override: Some(format!("{base}/token")),
+                par_url_override: Some(format!("{base}/par")),
+                ..Default::default()
+            },
+        );
+
+        let p = proxy.clone();
+        let request = tokio::spawn(async move {
+            p.trigger_reauth(0, None, None, ReauthReason::Unauthorized)
+                .await
+        });
+        let mut rx = proxy.suspension_rx.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.wait_for(|s| *s)).await??;
+        request.abort();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), proxy.wait_for_airlock())
+            .await
+            .context("the airlock stayed closed after the request was cancelled")??;
+        // The detached attempt ran to the end and was recorded.
+        assert_eq!(proxy.reauth_state.lock().await.attempts, 1);
         Ok(())
     }
 

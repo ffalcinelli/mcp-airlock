@@ -66,26 +66,29 @@ pub struct Config {
     /// Authorization endpoint override
     #[arg(
         long,
-        env = "MCP_AIRLOCK_KC_AUTH_URL",
+        env = "MCP_AIRLOCK_OIDC_AUTH_URL",
+        alias = "kc-auth-url",
         help_heading = "OIDC Configuration"
     )]
-    pub kc_auth_url: Option<String>,
+    pub oidc_auth_url: Option<String>,
 
     /// Token endpoint override
     #[arg(
         long,
-        env = "MCP_AIRLOCK_KC_TOKEN_URL",
+        env = "MCP_AIRLOCK_OIDC_TOKEN_URL",
+        alias = "kc-token-url",
         help_heading = "OIDC Configuration"
     )]
-    pub kc_token_url: Option<String>,
+    pub oidc_token_url: Option<String>,
 
     /// Pushed Authorization Request (PAR) endpoint override
     #[arg(
         long,
-        env = "MCP_AIRLOCK_KC_PAR_URL",
+        env = "MCP_AIRLOCK_OIDC_PAR_URL",
+        alias = "kc-par-url",
         help_heading = "OIDC Configuration"
     )]
-    pub kc_par_url: Option<String>,
+    pub oidc_par_url: Option<String>,
 
     /// Expected issuer of the authorization server the client ID is registered with
     #[arg(
@@ -166,10 +169,51 @@ pub struct Config {
     pub allow_insecure_http: bool,
 }
 
+/// Environment variables of the endpoint overrides before they were renamed
+/// (still read, with a deprecation warning), and their replacements.
+pub const DEPRECATED_ENV_VARS: [(&str, &str); 3] = [
+    ("MCP_AIRLOCK_KC_AUTH_URL", "MCP_AIRLOCK_OIDC_AUTH_URL"),
+    ("MCP_AIRLOCK_KC_TOKEN_URL", "MCP_AIRLOCK_OIDC_TOKEN_URL"),
+    ("MCP_AIRLOCK_KC_PAR_URL", "MCP_AIRLOCK_OIDC_PAR_URL"),
+];
+
 impl Config {
     /// Parses the process arguments and environment, exiting on errors.
+    /// Deprecated environment variables are applied too (see
+    /// [`Config::apply_deprecated_env`]).
     pub fn parse() -> Self {
-        Parser::parse()
+        let mut config: Self = Parser::parse();
+        config.apply_deprecated_env();
+        config
+    }
+
+    /// Fills the endpoint overrides that are still unset from their deprecated
+    /// `MCP_AIRLOCK_KC_*_URL` environment variables. [`Config::parse`] calls
+    /// it; call it yourself after `try_parse_from`. Returns the deprecated
+    /// variables that were used, so the caller can warn about them.
+    pub fn apply_deprecated_env(&mut self) -> Vec<&'static str> {
+        self.apply_deprecated_env_from(|name| std::env::var(name).ok())
+    }
+
+    fn apply_deprecated_env_from(
+        &mut self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Vec<&'static str> {
+        let fields = [
+            &mut self.oidc_auth_url,
+            &mut self.oidc_token_url,
+            &mut self.oidc_par_url,
+        ];
+        let mut used = Vec::new();
+        for (field, (old, _)) in fields.into_iter().zip(DEPRECATED_ENV_VARS) {
+            if field.is_none() {
+                if let Some(value) = lookup(old) {
+                    *field = Some(value);
+                    used.push(old);
+                }
+            }
+        }
+        used
     }
 
     /// The log directory: `--log-dir`, or a private per-user directory.
@@ -239,11 +283,11 @@ mod tests {
             "http://mcp/rpc",
             "--remote-sse-url",
             "http://mcp/sse",
-            "--kc-auth-url",
+            "--oidc-auth-url",
             "http://kc/auth",
-            "--kc-token-url",
+            "--oidc-token-url",
             "http://kc/token",
-            "--kc-par-url",
+            "--oidc-par-url",
             "http://kc/par",
             "--oidc-client-id",
             "custom-client",
@@ -256,7 +300,50 @@ mod tests {
         assert_eq!(config.oidc_client_id, "custom-client");
         assert_eq!(config.user_id, "custom-user");
         assert_eq!(config.oidc_redirect_url, "http://localhost:9999/cb");
-        assert_eq!(config.kc_auth_url, Some("http://kc/auth".to_string()));
+        assert_eq!(config.oidc_auth_url, Some("http://kc/auth".to_string()));
+        assert_eq!(config.oidc_token_url, Some("http://kc/token".to_string()));
+        assert_eq!(config.oidc_par_url, Some("http://kc/par".to_string()));
+    }
+
+    #[test]
+    fn test_config_deprecated_kc_flags_still_work() {
+        let config = Config::try_parse_from([
+            "mcp-airlock",
+            "--remote-mcp-url",
+            "http://mcp/rpc",
+            "--kc-auth-url",
+            "http://kc/auth",
+            "--kc-token-url",
+            "http://kc/token",
+            "--kc-par-url",
+            "http://kc/par",
+        ])
+        .unwrap();
+        assert_eq!(config.oidc_auth_url, Some("http://kc/auth".to_string()));
+        assert_eq!(config.oidc_token_url, Some("http://kc/token".to_string()));
+        assert_eq!(config.oidc_par_url, Some("http://kc/par".to_string()));
+    }
+
+    #[test]
+    fn test_config_deprecated_env_vars() {
+        let mut config = Config::try_parse_from([
+            "mcp-airlock",
+            "--remote-mcp-url",
+            "http://mcp/rpc",
+            "--oidc-token-url",
+            "http://new/token",
+        ])
+        .unwrap();
+        let used = config.apply_deprecated_env_from(|name| match name {
+            "MCP_AIRLOCK_KC_AUTH_URL" => Some("http://old/auth".into()),
+            "MCP_AIRLOCK_KC_TOKEN_URL" => Some("http://old/token".into()),
+            _ => None,
+        });
+        // An unset override takes the deprecated value; a set one keeps its own.
+        assert_eq!(config.oidc_auth_url, Some("http://old/auth".to_string()));
+        assert_eq!(config.oidc_token_url, Some("http://new/token".to_string()));
+        assert_eq!(config.oidc_par_url, None);
+        assert_eq!(used, vec!["MCP_AIRLOCK_KC_AUTH_URL"]);
     }
 
     #[test]

@@ -295,12 +295,12 @@ impl AuthManager {
             .auth_url_override
             .take()
             .or_else(|| metadata.as_ref().map(|m| m.authorization_endpoint.clone()))
-            .context("No authorization endpoint (set --kc-auth-url or a discovery URL)")?;
+            .context("No authorization endpoint (set --oidc-auth-url or a discovery URL)")?;
         let token_url = oidc_config
             .token_url_override
             .take()
             .or_else(|| metadata.as_ref().map(|m| m.token_endpoint.clone()))
-            .context("No token endpoint (set --kc-token-url or a discovery URL)")?;
+            .context("No token endpoint (set --oidc-token-url or a discovery URL)")?;
         let par_url = oidc_config
             .par_url_override
             .take()
@@ -311,7 +311,7 @@ impl AuthManager {
             })
             .context(
                 "Authorization server metadata has no pushed_authorization_request_endpoint \
-                 and no --kc-par-url override was provided",
+                 and no --oidc-par-url override was provided",
             )?;
         for (url, what) in [
             (&auth_url, "authorization endpoint"),
@@ -467,7 +467,8 @@ impl AuthManager {
         let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
 
         let app = Router::new()
-            .route("/callback", get(handle_callback))
+            // The path registered with the provider, not a fixed one.
+            .route(redirect.path(), get(handle_callback))
             // The browser must not keep a connection to this short-lived server:
             // a later login would otherwise reach the previous, stale handler.
             .layer(axum::middleware::map_response(
@@ -1500,6 +1501,45 @@ mod tests {
             assert_eq!(rx.await?, Ok(format!("code-{state}")));
             server.stop().await;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_loopback_server_listens_on_the_redirect_path() -> Result<()> {
+        let am = AuthManager {
+            client_id: "c".into(),
+            auth_url: "http://localhost/auth".into(),
+            token_url: "http://localhost/token".into(),
+            par_url: "http://localhost/par".into(),
+            redirect_url: "http://127.0.0.1:0/oauth/cb".into(),
+            resource: "res".into(),
+            http_client: reqwest::Client::new(),
+            vault: Vault::in_memory("svc"),
+            internal_url_tx: Arc::new(tokio::sync::Mutex::new(None)),
+            internal_callback_tx: Arc::new(tokio::sync::Mutex::new(None)),
+            issuer_name: "Mock Issuer".into(),
+            resource_name: "Mock Resource".into(),
+            success_html: Arc::new("OK".into()),
+            failure_html: Arc::new("FAIL".into()),
+            timeouts: Timeouts::fast(),
+            issuer: None,
+            iss_required: false,
+            as_nonce: Arc::default(),
+            as_scopes: None,
+            resource_scopes: None,
+            request_offline_access: false,
+        };
+        let (addr_tx, addr_rx) = oneshot::channel();
+        am.set_internal_callback_tx(addr_tx).await;
+        let (server, rx) = am.setup_loopback_server("s".into()).await?;
+        let addr = addr_rx.await?;
+
+        let other = reqwest::get(format!("http://{addr}/callback?state=s&code=x")).await?;
+        assert_eq!(other.status(), axum::http::StatusCode::NOT_FOUND);
+        let resp = reqwest::get(format!("http://{addr}/oauth/cb?state=s&code=the-code")).await?;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(rx.await?, Ok("the-code".to_string()));
+        server.stop().await;
         Ok(())
     }
 
